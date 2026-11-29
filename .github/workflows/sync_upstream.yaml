@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Sync upstream repo
         env:
-          UPSTREAM_URL: https://github.com/longbridge/gpui-fast
+          UPSTREAM_URL: https://github.com/longbridge/gpui-fast.git
           TARGET_BRANCH: main
         run: |
           git config --global user.name "github-actions[bot]"
