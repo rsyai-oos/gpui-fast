@@ -1048,6 +1048,8 @@ pub(crate) struct DeferredDraw {
     /// any phase, restored when its prepaint is reused.
     pub(crate) accessed_entities: FxHashSet<EntityId>,
     pub(crate) enclosing_retained: crate::fast::retained::EnclosingRetained,
+    pub(crate) retained_records: crate::fast::retained::DeferredRecords,
+    pub(crate) fast_beyond_window: crate::fast::beyond_window::DeferredBeyond,
 }
 
 pub(crate) struct Frame {
@@ -1271,8 +1273,10 @@ pub struct Window {
     pub(crate) retained_state: crate::fast::retained::RetainedState,
     pub(crate) text_style_stack: crate::fast::text_style::TextStyleStack,
     pub(crate) fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache,
+    pub(crate) fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation,
     pub(crate) fast_layers: crate::fast::layers::WindowLayers,
     pub(crate) fast_composition: crate::fast::composition::WindowCompositionHandle,
+    pub(crate) fast_popups: crate::fast::beyond_window::WindowPopups,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -2482,8 +2486,10 @@ impl Window {
             retained_state: crate::fast::retained::RetainedState::new(cx),
             text_style_stack: crate::fast::text_style::TextStyleStack::default(),
             fast_glyph_bounds: crate::fast::glyphs::GlyphBoundsCache::default(),
+            fast_glyph_transformation: crate::fast::glyph_transform::GlyphTransformation::default(),
             fast_layers: crate::fast::layers::WindowLayers::default(),
             fast_composition: crate::fast::composition::WindowCompositionHandle::default(),
+            fast_popups: Default::default(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -4396,6 +4402,7 @@ impl Window {
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
+                let records = crate::fast::retained::DeferredRecording::start(self);
                 if let Some(mut element) = element {
                     let recording =
                         crate::fast::retained::begin_deferred_prepaint(self, deferred_draw_ix, cx);
@@ -4425,6 +4432,7 @@ impl Window {
                     );
                     self.reuse_prepaint(prepaint_range);
                 }
+                crate::fast::retained::end_deferred_records(records, self, deferred_draw_ix, cx);
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                     prepaint_start..prepaint_end;
@@ -4459,6 +4467,7 @@ impl Window {
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let enclosing = &deferred_draw.enclosing_retained;
+                crate::fast::beyond_window::begin_paint(self, deferred_draw.fast_beyond_window);
                 let recording = crate::fast::retained::begin_deferred_paint(self, enclosing, cx);
                 let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                     self.with_rendered_view(deferred_draw.current_view, |window| {
@@ -4473,6 +4482,7 @@ impl Window {
                 deferred_draw.accessed_entities.extend(accessed_entities);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
+                crate::fast::retained::reuse_deferred_paint(self, deferred_draw, &paint_start);
             }
             let paint_end = self.paint_index();
             deferred_draw.paint_range = paint_start..paint_end;
@@ -4502,6 +4512,7 @@ impl Window {
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
         crate::fast::a11y::reuse_prepaint(self, &range);
+        crate::fast::beyond_window::bands::reuse_prepaint(self, &range);
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4550,6 +4561,8 @@ impl Window {
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
                     enclosing_retained: crate::fast::retained::EnclosingRetained::default(),
+                    retained_records: deferred_draw.retained_records.clone(),
+                    fast_beyond_window: deferred_draw.fast_beyond_window,
                 }),
         );
     }
@@ -5039,6 +5052,8 @@ impl Window {
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
             enclosing_retained: crate::fast::retained::enclosing_retained(self),
+            retained_records: crate::fast::retained::DeferredRecords::default(),
+            fast_beyond_window: Default::default(),
         });
     }
 
@@ -5394,7 +5409,7 @@ impl Window {
         let glyph_origin = origin.scale(scale_factor);
 
         let (integer_origin, subpixel_variant) = crate::fast::glyphs::quantize_origin(glyph_origin);
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let subpixel_rendering = crate::fast::glyph_transform::subpixel(self, font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -5430,7 +5445,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: crate::fast::glyph_transform::current(self),
                 });
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
@@ -5440,7 +5455,7 @@ impl Window {
                     content_mask,
                     color: color.opacity(element_opacity),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation: crate::fast::glyph_transform::current(self),
                 });
             }
         }
@@ -6268,6 +6283,10 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if let Some(result) = crate::fast::beyond_window::outside_press::dispatch(self, &event, cx)
+        {
+            return result;
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
