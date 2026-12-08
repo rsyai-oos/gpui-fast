@@ -14,7 +14,7 @@ The first release is `v0.1.0`. Every release version comes from its Git tag;
 neither upstream Cargo manifests nor `release.toml` store the release version.
 Tags must point to commits already merged into `main`.
 
-1. Configure the repository Actions secret `CARGO_REGISTRY_TOKEN` with a
+1. Configure the native-shell/publisher Actions secret `CARGO_REGISTRY_TOKEN` with a
    crates.io token permitted to publish all ten package names. The first
    publication also needs permission to create those packages.
 2. Merge the release workflow and subsequent release changes through a PR.
@@ -29,6 +29,11 @@ Pushing `v*` runs validation on Linux, macOS and Windows, checks the Web
 backend on nightly (matching upstream's Web example), and then publishes in
 dependency order. Cargo verifies each unpacked package before uploading it
 and waits until its version is available in the registry index.
+
+Tagged releases run on GitHub-hosted runners in native-shell/publisher. The source
+workflow dispatches the release using `NATIVE_SHELL_DISPATCH_TOKEN`. Linux and Windows
+validation gate publication, and macOS validates alongside them. To retry, run
+`gh workflow run gpui-fast.yml -R native-shell/publisher -f tag=vX.Y.Z -f dry_run=false`.
 
 Changes to release configuration also run the validation jobs on pull requests,
 using version `0.999.0` for rehearsal, above any published release so that
@@ -49,7 +54,7 @@ local rehearsal to test before creating that tag.
 
 `bun script/prepare-release.ts --tag v0.1.0` generates `target/release-workspace`.
 Only these generated copies receive package names, compatible sibling versions,
-registry dependency substitutions, repository/homepage URLs, descriptions,
+registry dependency substitutions, repository URLs, descriptions,
 READMEs and license files. Original manifests and Rust source stay unchanged.
 Published metadata retains upstream authors and adds Longbridge;
 the bundled license retains Zed's copyright and credits Longbridge's contributions.
